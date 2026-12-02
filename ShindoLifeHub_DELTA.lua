@@ -1,9 +1,10 @@
 --[[
 ================================================================
-  SHINDO LIFE HUB - DELTA EDITION - v1.0
+  SHINDO LIFE HUB - DELTA EDITION - v1.1
 ================================================================
   FITUR:
-   [Utama]   Auto Attack (spam Z/X/C/V/F), Auto Farm musuh+misi,
+   [Utama]   Auto Attack (spam Z/X/C/V/F), Auto Farm v2 (melayang,
+             kunci target sampai mati, spam kunai/skill), Auto Scroll,
              Auto Target, Unlimited Stamina/Chakra
    [Gerak]   WalkSpeed, JumpPower, Infinite Jump, Fly, Noclip
    [Teleport] Lokasi map (scan otomatis), Teleport pemain,
@@ -65,6 +66,12 @@ local Flags = {
     AutoTarget  = false,
     AutoFarm    = false,
     FarmRange   = 300,
+    FarmMode    = "melayang",
+    HoverHeight = 8,
+    HoverDist   = 15,
+    FarmAttack  = true,
+    ToolSpam    = true,
+    AutoScroll  = false,
     InfStats    = false,
     WalkSpeed   = 16,
     JumpPower   = 50,
@@ -264,7 +271,8 @@ end)
 
 -- ================= AUTO TARGET =================
 RunService.Heartbeat:Connect(function()
-    if Flags.AutoTarget and Root and Root.Parent then
+    if Flags.AutoTarget and not (Flags.AutoFarm and Flags.FarmMode ~= "teleport")
+        and Root and Root.Parent then
         pcall(function()
             local enemy = FindNearestEnemy(600)
             if enemy then
@@ -280,32 +288,253 @@ RunService.Heartbeat:Connect(function()
     end
 end)
 
--- ================= AUTO FARM =================
--- Logika: kalau ada musuh -> teleport ke musuh.
--- Kalau tidak ada musuh -> cari NPC misi, teleport, terima misinya.
+-- ================= AUTO FARM v2 =================
+-- Target DIKUNCI sampai mati, baru cari musuh berikutnya.
+-- Mode "melayang": melayang mulus di dekat musuh sambil spam
+-- skill + kunai (ngambang, lempar terus-terusan cepat sampai mati).
+-- Mode "teleport": perilaku lama (loncat ke musuh, patah-patah).
+local FarmTarget = nil
+local lastMissionFire = 0
+
+local function TargetAlive()
+    if not FarmTarget or not FarmTarget.Parent then
+        return false
+    end
+    local hum = FarmTarget:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        return false
+    end
+    return true
+end
+
+-- Spam skill (dipakai Auto Attack & Auto Farm)
+local function DoSkillSpam()
+    for _, key in ipairs(SKILL_KEYS) do
+        if Flags["Skill" .. key] then
+            pcall(function()
+                VIM:SendKeyEvent(true, key, false, game)
+            end)
+            task.wait(0.05)
+            pcall(function()
+                VIM:SendKeyEvent(false, key, false, game)
+            end)
+            task.wait(0.05)
+        end
+    end
+end
+
+-- Pakai senjata lempar (kunai/shuriken/bom) kalau ada,
+-- kalau nggak ada pukul biasa. Dipanggil cepat terus-menerus.
+local function SpamThrowTool()
+    pcall(function()
+        local tool = Char and Char:FindFirstChildOfClass("Tool") or nil
+        local function isThrowable(t)
+            local n = string.lower(t.Name)
+            return string.find(n, "kunai", 1, true)
+                or string.find(n, "shuriken", 1, true)
+                or string.find(n, "senbon", 1, true)
+                or string.find(n, "bomb", 1, true)
+        end
+        if not (tool and isThrowable(tool)) then
+            local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+            if bp then
+                for _, t in ipairs(bp:GetChildren()) do
+                    if t:IsA("Tool") and isThrowable(t) then
+                        if Humanoid then
+                            Humanoid:EquipTool(t)
+                        end
+                        tool = t
+                        break
+                    end
+                end
+            end
+        end
+        if tool and tool:IsA("Tool") then
+            tool:Activate()
+        else
+            pcall(function() VirtualUser:Button1Down() end)
+            pcall(function() VirtualUser:Button1Up() end)
+        end
+    end)
+end
+
+-- Fisik melayang: BodyVelocity menahan gravitasi biar ngambang tenang
+local hoverVel = nil
+
+local function StartHover()
+    if not Root then return end
+    if not hoverVel or not hoverVel.Parent or hoverVel.Parent ~= Root then
+        if hoverVel then
+            pcall(function() hoverVel:Destroy() end)
+        end
+        hoverVel = Instance.new("BodyVelocity")
+        hoverVel.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+        hoverVel.Velocity = Vector3.new(0, 0, 0)
+        hoverVel.Parent = Root
+    end
+end
+
+local function StopHover()
+    if hoverVel then
+        pcall(function() hoverVel:Destroy() end)
+        hoverVel = nil
+    end
+end
+
+-- Gerakan mulus tiap frame (mode melayang & jarak).
+-- Nggak patah-patah lagi karena posisi dihitung tiap frame,
+-- bukan loncat-loncat tiap 0.5 detik kayak versi lama.
+RunService.Heartbeat:Connect(function()
+    if not Flags.AutoFarm then return end
+    if Flags.FarmMode == "teleport" or Flags.Fly then return end
+    if not TargetAlive() then return end
+    pcall(function()
+        RefreshChar()
+        if not Root then return end
+        local hrp = GetRootOf(FarmTarget)
+        if not hrp then return end
+        StartHover()
+        local tPos = hrp.Position
+        local dir = Vector3.new(Root.Position.X - tPos.X, 0,
+            Root.Position.Z - tPos.Z)
+        if dir.Magnitude < 0.5 then
+            dir = Vector3.new(0, 0, 1)
+        end
+        if Flags.FarmMode == "melayang" then
+            -- Ngambang di atas musuh, agak menjauh dikit
+            local off = dir.Unit * (Flags.HoverHeight * 0.7)
+            local stand = Vector3.new(tPos.X + off.X,
+                tPos.Y + Flags.HoverHeight, tPos.Z + off.Z)
+            Root.CFrame = Root.CFrame:Lerp(
+                CFrame.lookAt(stand, tPos), 0.5)
+        else
+            -- Melayang menghadap musuh pada jarak tertentu (enak buat kunai)
+            local off = dir.Unit * Flags.HoverDist
+            local stand = Vector3.new(tPos.X + off.X, tPos.Y + 4,
+                tPos.Z + off.Z)
+            Root.CFrame = Root.CFrame:Lerp(
+                CFrame.lookAt(stand, tPos), 0.5)
+        end
+    end)
+end)
+
+-- Otak farm: kunci target, serang sampai mati, ambil misi kalau sepi
 task.spawn(function()
     while true do
-        task.wait(0.5)
+        task.wait(0.35)
         if Flags.AutoFarm then
             pcall(function()
                 RefreshChar()
                 if not Root then return end
-                local enemy = FindNearestEnemy(Flags.FarmRange)
-                if enemy then
-                    local hrp = GetRootOf(enemy)
-                    if hrp then
-                        Root.CFrame = hrp.CFrame + Vector3.new(0, 4, 0)
+                if not TargetAlive() then
+                    FarmTarget = FindNearestEnemy(Flags.FarmRange)
+                end
+                if FarmTarget then
+                    if Flags.FarmMode == "teleport" then
+                        local hrp = GetRootOf(FarmTarget)
+                        if hrp then
+                            Root.CFrame = CFrame.lookAt(
+                                hrp.Position + Vector3.new(0, 5, 0),
+                                hrp.Position)
+                        end
+                    end
+                    if Flags.FarmAttack then
+                        DoSkillSpam()
                     end
                 else
+                    -- Nggak ada musuh: cari NPC misi & terima misinya
                     local npc, npcRoot = FindMissionNPC()
                     if npc and npcRoot then
-                        Root.CFrame = npcRoot.CFrame + Vector3.new(0, 3, 4)
-                        for _, pp in ipairs(npc:GetDescendants()) do
-                            if pp:IsA("ProximityPrompt") then
-                                pcall(function()
-                                    fireproximityprompt(pp)
-                                end)
+                        if (Root.Position - npcRoot.Position).Magnitude > 12 then
+                            Root.CFrame = CFrame.lookAt(
+                                npcRoot.Position + Vector3.new(0, 3, 6),
+                                npcRoot.Position)
+                        end
+                        if tick() - lastMissionFire > 1.5 then
+                            lastMissionFire = tick()
+                            for _, pp in ipairs(npc:GetDescendants()) do
+                                if pp:IsA("ProximityPrompt") then
+                                    pcall(function()
+                                        fireproximityprompt(pp)
+                                    end)
+                                end
                             end
+                        end
+                    end
+                end
+            end)
+        else
+            if FarmTarget then
+                FarmTarget = nil
+            end
+            StopHover()
+        end
+    end
+end)
+
+-- Lemparan cepat terus-menerus (kunai/pukulan) selagi farm nyala
+task.spawn(function()
+    while true do
+        task.wait(0.15)
+        if Flags.AutoFarm and Flags.FarmAttack and Flags.ToolSpam
+            and TargetAlive() then
+            SpamThrowTool()
+        end
+    end
+end)
+
+-- ================= AUTO SCROLL =================
+-- Cari objek bernama *scroll* di map, terbang ke situ lalu ambil
+-- otomatis (sentuh / fire prompt). Setelah itu farm lanjut sendiri.
+local function FindScrolls()
+    local found = {}
+    local function scan(container, depth)
+        if depth > 4 then return end
+        for _, obj in ipairs(container:GetChildren()) do
+            local lname = string.lower(obj.Name)
+            if string.find(lname, "scroll", 1, true) then
+                if obj:IsA("BasePart") then
+                    table.insert(found, obj)
+                elseif obj:IsA("Model") or obj:IsA("Folder") then
+                    local r = GetRootOf(obj)
+                        or obj:FindFirstChildWhichIsA("BasePart", true)
+                    if r then
+                        table.insert(found, obj)
+                    end
+                end
+            elseif obj:IsA("Model") or obj:IsA("Folder") then
+                scan(obj, depth + 1)
+            end
+        end
+    end
+    pcall(function() scan(Workspace, 0) end)
+    return found
+end
+
+task.spawn(function()
+    while true do
+        task.wait(2)
+        if Flags.AutoScroll then
+            pcall(function()
+                RefreshChar()
+                if not Root then return end
+                local scrolls = FindScrolls()
+                if #scrolls > 0 then
+                    local obj = scrolls[1]
+                    local part
+                    if obj:IsA("BasePart") then
+                        part = obj
+                    else
+                        part = GetRootOf(obj) or obj
+                    end
+                    -- Terbang ke scroll & sentuh biar keambil
+                    Root.CFrame = part.CFrame + Vector3.new(0, 3, 0)
+                    task.wait(0.2)
+                    for _, pp in ipairs(obj:GetDescendants()) do
+                        if pp:IsA("ProximityPrompt") then
+                            pcall(function()
+                                fireproximityprompt(pp)
+                            end)
                         end
                     end
                 end
@@ -820,8 +1049,10 @@ end
 local TabMain = Window:MakeTab({ Name = "Utama", PremiumOnly = false })
 
 AddInfo(TabMain, "Cara Pakai",
-    "Auto Attack: spam skill otomatis (pastikan keybind skill default Z/X/C/V/F). "
-    .. "Auto Farm: cari musuh terdekat, kalau tidak ada cari NPC misi lalu terima misinya.")
+    "Auto Farm v2: melayang mulus di dekat musuh, KUNCI target, spam skill + "
+    .. "kunai/pukulan terus-menerus sampai mati, lalu otomatis pindah ke musuh "
+    .. "berikutnya. Kalau musuh habis, otomatis ambil misi dari NPC. "
+    .. "Auto Scroll: terbang ke scroll terdekat lalu ambil otomatis.")
 
 TabMain:AddSection({ Name = "Tempur" })
 
@@ -854,15 +1085,66 @@ TabMain:AddToggle({
 TabMain:AddSection({ Name = "Farming" })
 
 TabMain:AddToggle({
-    Name = "Auto Farm (musuh + misi)",
+    Name = "Auto Farm v2 (melayang + serang sampai mati)",
     Default = false,
     Callback = function(v) Flags.AutoFarm = v end,
+})
+
+TabMain:AddDropdown({
+    Name = "Mode Farm",
+    Default = "Melayang (atas musuh)",
+    Options = {
+        "Melayang (atas musuh)",
+        "Jarak (hadap musuh, enak buat kunai)",
+        "Teleport (lama)",
+    },
+    Callback = function(v)
+        if v == "Jarak (hadap musuh, enak buat kunai)" then
+            Flags.FarmMode = "jarak"
+        elseif v == "Teleport (lama)" then
+            Flags.FarmMode = "teleport"
+        else
+            Flags.FarmMode = "melayang"
+        end
+    end,
+})
+
+TabMain:AddSlider({
+    Name = "Ketinggian Melayang (studs)",
+    Min = 3, Max = 40, Default = 8,
+    Callback = function(v) Flags.HoverHeight = v end,
+})
+
+TabMain:AddSlider({
+    Name = "Jarak Hadap Musuh (studs)",
+    Min = 5, Max = 80, Default = 15,
+    Callback = function(v) Flags.HoverDist = v end,
+})
+
+TabMain:AddToggle({
+    Name = "Auto Attack saat Farm (spam skill)",
+    Default = true,
+    Callback = function(v) Flags.FarmAttack = v end,
+})
+
+TabMain:AddToggle({
+    Name = "Spam Kunai / Pukulan (cepat terus)",
+    Default = true,
+    Callback = function(v) Flags.ToolSpam = v end,
 })
 
 TabMain:AddSlider({
     Name = "Jarak Cari Musuh (studs)",
     Min = 50, Max = 2000, Default = 300,
     Callback = function(v) Flags.FarmRange = v end,
+})
+
+TabMain:AddSection({ Name = "Scroll" })
+
+TabMain:AddToggle({
+    Name = "Auto Scroll (terbang & ambil scroll otomatis)",
+    Default = false,
+    Callback = function(v) Flags.AutoScroll = v end,
 })
 
 TabMain:AddSection({ Name = "Stat" })
@@ -1193,6 +1475,7 @@ TabMisc:AddButton({
     Callback = function()
         Flags.AutoAttack = false
         Flags.AutoFarm = false
+        Flags.AutoScroll = false
         Flags.AutoTarget = false
         Flags.InfStats = false
         Flags.InfJump = false
@@ -1203,6 +1486,8 @@ TabMisc:AddButton({
         Flags.AutoSpin = false
         Flags.AutoConfirm = false
         Flags.LockMove = false
+        FarmTarget = nil
+        StopHover()
         StopFly()
         RemovePlayerESP()
         RemoveEnemyESP()
@@ -1216,7 +1501,7 @@ TabMisc:AddButton({
 })
 
 AddInfo(TabMisc, "Info",
-    "Shindo Life Hub v1.0 - DELTA Edition. Fitur farm/spin memakai metode generic "
+    "Shindo Life Hub v1.1 - DELTA Edition. Fitur farm/spin memakai metode generic "
     .. "(scan otomatis) supaya lebih tahan update game. Gunakan dengan bijak, risiko ban ditanggung sendiri.")
 
 -- ================= INIT =================

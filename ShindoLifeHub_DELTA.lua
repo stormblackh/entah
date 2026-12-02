@@ -1,11 +1,15 @@
 --[[
 ================================================================
-  SHINDO LIFE HUB - DELTA EDITION - v1.1
+  SHINDO LIFE HUB - DELTA EDITION - v1.2
 ================================================================
   FITUR:
-   [Utama]   Auto Attack (spam Z/X/C/V/F), Auto Farm v2 (melayang,
-             kunci target sampai mati, spam kunai/skill), Auto Scroll,
-             Auto Target, Unlimited Stamina/Chakra
+   [Utama]   Auto Attack (spam Z/X/C/V/F), Auto Farm v2 (terbang
+             fisik BodyVelocity, kunci target sampai mati, spam
+             kunai/skill), Auto Quest (CLIENTTALK missiongivers),
+             Auto Scroll (ClickDetector/invoke/prompt), Auto Target,
+             Unlimited Stamina/Chakra
+   [Boss]    Auto Boss (deteksi Tailed/Fate Spirit + HP besar,
+             serang sampai mati), Auto Misi Boss, Teleport ke Boss
    [Gerak]   WalkSpeed, JumpPower, Infinite Jump, Fly, Noclip
    [Teleport] Lokasi map (scan otomatis), Teleport pemain,
              Simpan lokasi sendiri
@@ -16,9 +20,12 @@
   CATATAN:
    - Dirancang untuk DELTA EXECUTOR. API yang dipakai
      (HttpGet, VirtualInputManager, fireproximityprompt,
-     getconnections, getgenv) semuanya didukung Delta.
-   - Auto Farm & Auto Spin memakai metode GENERIC (scan objek
-     dan tombol secara otomatis), jadi lebih tahan update game.
+     fireclickdetector, getconnections, getgenv) didukung Delta.
+   - Berdasarkan riset script Shindo Life: misi desa ada di
+     folder workspace.missiongivers (RemoteEvent CLIENTTALK),
+     scroll diambil via ClickDetector/RemoteEvent invoke, dan
+     gerak farm yang benar = BodyVelocity + BodyGyro (fisik
+     mulus), bukan CFrame loncat-loncat.
    - Auto Spin: BUKA dulu menu spin di game, baru nyalakan.
    - Gunakan dengan risiko sendiri (bisa kena ban, pakai alt).
 ================================================================
@@ -72,6 +79,11 @@ local Flags = {
     FarmAttack  = true,
     ToolSpam    = true,
     AutoScroll  = false,
+    AutoQuest   = false,
+    AutoBoss    = false,
+    BossMission = false,
+    BossMinHP   = 5000,
+    FarmSpeed   = 80,
     InfStats    = false,
     WalkSpeed   = 16,
     JumpPower   = 50,
@@ -132,9 +144,23 @@ RefreshChar()
 local ENEMY_EXCLUDE = {
     "mission", "quest", "npc", "shop", "trainer",
     "dummy", "training", "zone", "spawner", "effect",
+    "rank", "wood", "log", "target",
 }
--- Kata kunci untuk mencari NPC pemberi misi (boleh diedit)
+-- Kata kunci untuk mencari NPC pemberi misi (fallback)
 local MISSION_KEYWORDS = { "mission", "quest", "task" }
+-- Nama boss per riset wiki Shindo Life (Tailed/Fate Spirit,
+-- Jayramaki, Headless Korashi, Sand Crawler, dll)
+local BOSS_KEYWORDS = {
+    "tailed spirit", "fate spirit", "jayramaki", "korashi",
+    "sand crawler", "apol spirit", "eagle companion", "santa platinum",
+}
+-- Penyaring untuk deteksi boss (tanpa kata npc/maki supaya
+-- boss seperti Jayramaki tetap kebaca)
+local BOSS_EXCLUDE = {
+    "mission", "quest", "shop", "trainer", "dummy",
+    "training", "zone", "spawner", "effect", "rank",
+    "wood", "log", "target",
+}
 
 local function IsCharacterOfPlayer(model)
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -151,6 +177,27 @@ local function GetRootOf(model)
         or model:FindFirstChild("Torso")
         or model.PrimaryPart
         or model:FindFirstChildWhichIsA("BasePart")
+end
+
+-- Teleport bertahap (hop kecil-kecil) ke posisi tujuan: lebih aman
+-- dari cek teleport game dibanding loncat sekaligus ribuan studs.
+local function HopTeleport(goalCF, maxStep)
+    RefreshChar()
+    if not Root then return end
+    maxStep = maxStep or 120
+    local pos = goalCF.Position
+    local look = goalCF.LookVector
+    for _ = 1, 40 do
+        if not Root or not Root.Parent then break end
+        local cur = Root.Position
+        local d = pos - cur
+        if d.Magnitude <= maxStep then
+            Root.CFrame = CFrame.lookAt(pos, pos + look)
+            break
+        end
+        Root.CFrame = CFrame.lookAt(cur + d.Unit * maxStep, pos)
+        task.wait(0.05)
+    end
 end
 
 local function IsEnemy(model)
@@ -210,27 +257,62 @@ local function FindNearestEnemy(maxDist)
     return bestModel
 end
 
--- NPC pemberi misi terdekat (berdasarkan MISSION_KEYWORDS)
+-- NPC pemberi misi. Di Shindo Life semua pemberi misi desa ada di
+-- folder workspace.missiongivers (punya Head.givemission atau
+-- RemoteEvent CLIENTTALK). Kalau foldernya tidak ada (map/event
+-- lain), fallback cari lewat kata kunci nama.
+local function IsMissionGiver(model)
+    if not model:IsA("Model") then return false end
+    local head = model:FindFirstChild("Head")
+    if head and head:FindFirstChild("givemission") then
+        return true
+    end
+    if model:FindFirstChild("CLIENTTALK", true) then
+        return true
+    end
+    local lname = string.lower(model.Name)
+    for _, kw in ipairs(MISSION_KEYWORDS) do
+        if string.find(lname, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
 local function FindMissionNPC()
     if not Root then return nil, nil end
     local bestDist, bestModel, bestRoot = math.huge, nil, nil
 
+    local function consider(model)
+        local r = GetRootOf(model)
+        if r then
+            local d = (r.Position - Root.Position).magnitude
+            if d < bestDist then
+                bestDist, bestModel, bestRoot = d, model, r
+            end
+        end
+    end
+
+    -- Cara utama: folder resmi missiongivers Shindo Life
+    local mg = Workspace:FindFirstChild("missiongivers")
+    if mg then
+        for _, model in ipairs(mg:GetChildren()) do
+            if model:IsA("Model") and IsMissionGiver(model) then
+                consider(model)
+            end
+        end
+        if bestModel then
+            return bestModel, bestRoot
+        end
+    end
+
+    -- Fallback: scan kata kunci (map/event lain)
     local function scan(container, depth)
         if depth > 3 then return end
         for _, obj in ipairs(container:GetChildren()) do
             if obj:IsA("Model") then
-                local lname = string.lower(obj.Name)
-                for _, kw in ipairs(MISSION_KEYWORDS) do
-                    if string.find(lname, kw, 1, true) then
-                        local r = GetRootOf(obj)
-                        if r then
-                            local d = (r.Position - Root.Position).magnitude
-                            if d < bestDist then
-                                bestDist, bestModel, bestRoot = d, obj, r
-                            end
-                        end
-                        break
-                    end
+                if IsMissionGiver(obj) then
+                    consider(obj)
                 end
                 scan(obj, depth + 1)
             elseif obj:IsA("Folder") then
@@ -242,8 +324,142 @@ local function FindMissionNPC()
     return bestModel, bestRoot
 end
 
+-- Cek apakah misi sedang aktif (GUI "mission" di PlayerGui).
+-- Dipakai biar misi tidak di-accept berkali-kali.
+local function QuestActive()
+    local found = false
+    local function scan(gui, depth)
+        if found or not gui or depth > 2 then return end
+        for _, obj in ipairs(gui:GetChildren()) do
+            local n = string.lower(obj.Name)
+            if obj:IsA("ScreenGui") then
+                if obj.Visible and string.find(n, "mission", 1, true) then
+                    found = true
+                    return
+                end
+                scan(obj, depth + 1)
+            elseif obj:IsA("GuiObject") then
+                if obj.Visible and string.find(n, "mission", 1, true) then
+                    found = true
+                    return
+                end
+                scan(obj, depth + 1)
+            end
+        end
+    end
+    pcall(function()
+        scan(LocalPlayer:FindFirstChildOfClass("PlayerGui"), 0)
+    end)
+    return found
+end
+
+-- Terima misi lewat RemoteEvent CLIENTTALK (metode asli Shindo
+-- Life: FireServer() lalu FireServer("accept")). Dirotasi 3 pola
+-- biar aman kalau server minta format lain:
+-- 1 = () + ("accept")   2 = (player)   3 = ProximityPrompt.
+local questFirePattern = 0
+local lastQuestFire = 0
+local function AcceptQuestFrom(npc)
+    if not npc or not npc.Parent then return end
+    if tick() - lastQuestFire < 1.0 then return end
+    lastQuestFire = tick()
+    questFirePattern = (questFirePattern % 3) + 1
+    if questFirePattern == 1 then
+        pcall(function()
+            local ct = npc:FindFirstChild("CLIENTTALK", true)
+            if ct and ct:IsA("RemoteEvent") then
+                ct:FireServer()
+                ct:FireServer("accept")
+            end
+        end)
+    elseif questFirePattern == 2 then
+        pcall(function()
+            local ct = npc:FindFirstChild("CLIENTTALK", true)
+            if ct and ct:IsA("RemoteEvent") then
+                ct:FireServer(LocalPlayer)
+            end
+        end)
+    else
+        pcall(function()
+            if fireproximityprompt == nil then return end
+            for _, pp in ipairs(npc:GetDescendants()) do
+                if pp:IsA("ProximityPrompt") then
+                    fireproximityprompt(pp)
+                end
+            end
+        end)
+    end
+end
+
+-- ================= DETEKSI BOSS =================
+-- Boss Shindo Life (riset wiki): Tailed/Fate Spirit per desa,
+-- Jayramaki, Headless Korashi, Sand Crawler, dll, plus deteksi
+-- cadangan lewat MaxHealth besar (bisa diatur di tab Boss).
+local function IsBoss(model)
+    if not model or not model:IsA("Model") then return false end
+    if model == Char or IsCharacterOfPlayer(model) then return false end
+    local lname = string.lower(model.Name)
+    for _, word in ipairs(BOSS_EXCLUDE) do
+        if string.find(lname, word, 1, true) then
+            return false
+        end
+    end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if hum.MaxHealth >= Flags.BossMinHP then return true end
+    for _, kw in ipairs(BOSS_KEYWORDS) do
+        if string.find(lname, kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local BossTarget = nil
+
+local function FindNearestBoss(maxDist)
+    if not Root then return nil end
+    local bestDist = maxDist or math.huge
+    local bestModel = nil
+    local function scan(container, depth)
+        if depth > 4 then return end
+        for _, obj in ipairs(container:GetChildren()) do
+            if obj:IsA("Model") then
+                if IsBoss(obj) then
+                    local r = GetRootOf(obj)
+                    if r then
+                        local d = (r.Position - Root.Position).magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            bestModel = obj
+                        end
+                    end
+                end
+                scan(obj, depth + 1)
+            elseif obj:IsA("Folder") then
+                scan(obj, depth + 1)
+            end
+        end
+    end
+    pcall(function() scan(Workspace, 0) end)
+    return bestModel
+end
+
 -- ================= AUTO ATTACK =================
 local SKILL_KEYS = { "Z", "X", "C", "V", "F" }
+
+-- Kirim satu tombol skill (tekan + lepas). Enum.KeyCode dipakai
+-- supaya kompatibel semua executor.
+local function SendSkillKey(key)
+    local kc = Enum.KeyCode[key] or key
+    pcall(function()
+        VIM:SendKeyEvent(true, kc, false, game)
+    end)
+    task.wait(0.05)
+    pcall(function()
+        VIM:SendKeyEvent(false, kc, false, game)
+    end)
+end
 
 task.spawn(function()
     while true do
@@ -251,13 +467,7 @@ task.spawn(function()
             pcall(function()
                 for _, key in ipairs(SKILL_KEYS) do
                     if Flags["Skill" .. key] then
-                        pcall(function()
-                            VIM:SendKeyEvent(true, key, false, game)
-                        end)
-                        task.wait(0.06)
-                        pcall(function()
-                            VIM:SendKeyEvent(false, key, false, game)
-                        end)
+                        SendSkillKey(key)
                         task.wait(0.06)
                     end
                 end
@@ -271,7 +481,9 @@ end)
 
 -- ================= AUTO TARGET =================
 RunService.Heartbeat:Connect(function()
-    if Flags.AutoTarget and not (Flags.AutoFarm and Flags.FarmMode ~= "teleport")
+    if Flags.AutoTarget
+        and not ((Flags.AutoFarm or Flags.AutoBoss)
+            and Flags.FarmMode ~= "teleport")
         and Root and Root.Parent then
         pcall(function()
             local enemy = FindNearestEnemy(600)
@@ -294,7 +506,6 @@ end)
 -- skill + kunai (ngambang, lempar terus-terusan cepat sampai mati).
 -- Mode "teleport": perilaku lama (loncat ke musuh, patah-patah).
 local FarmTarget = nil
-local lastMissionFire = 0
 
 local function TargetAlive()
     if not FarmTarget or not FarmTarget.Parent then
@@ -311,13 +522,7 @@ end
 local function DoSkillSpam()
     for _, key in ipairs(SKILL_KEYS) do
         if Flags["Skill" .. key] then
-            pcall(function()
-                VIM:SendKeyEvent(true, key, false, game)
-            end)
-            task.wait(0.05)
-            pcall(function()
-                VIM:SendKeyEvent(false, key, false, game)
-            end)
+            SendSkillKey(key)
             task.wait(0.05)
         end
     end
@@ -358,19 +563,43 @@ local function SpamThrowTool()
     end)
 end
 
--- Fisik melayang: BodyVelocity menahan gravitasi biar ngambang tenang
+-- Fisik terbang farm: BodyVelocity (mendorong badan ke titik
+-- tumpu) + BodyGyro (hadapin musuh) + PlatformStand. Ini metode
+-- farm script Shindo Life pada umumnya: gerak fisik mulus,
+-- bukan CFrame loncat-loncat, jadi nggak kelihatan "jalan dikit-dikit".
 local hoverVel = nil
+local hoverGyro = nil
 
 local function StartHover()
+    RefreshChar()
     if not Root then return end
-    if not hoverVel or not hoverVel.Parent or hoverVel.Parent ~= Root then
-        if hoverVel then
-            pcall(function() hoverVel:Destroy() end)
+    if hoverVel and hoverVel.Parent == Root
+        and hoverGyro and hoverGyro.Parent == Root then
+        if Humanoid then
+            pcall(function() Humanoid.PlatformStand = true end)
         end
-        hoverVel = Instance.new("BodyVelocity")
-        hoverVel.MaxForce = Vector3.new(1e9, 1e9, 1e9)
-        hoverVel.Velocity = Vector3.new(0, 0, 0)
-        hoverVel.Parent = Root
+        return
+    end
+    if hoverVel then
+        pcall(function() hoverVel:Destroy() end)
+        hoverVel = nil
+    end
+    if hoverGyro then
+        pcall(function() hoverGyro:Destroy() end)
+        hoverGyro = nil
+    end
+    hoverVel = Instance.new("BodyVelocity")
+    hoverVel.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+    hoverVel.P = 1e4
+    hoverVel.Velocity = Vector3.new(0, 0, 0)
+    hoverVel.Parent = Root
+    hoverGyro = Instance.new("BodyGyro")
+    hoverGyro.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+    hoverGyro.P = 9e4
+    hoverGyro.D = 500
+    hoverGyro.Parent = Root
+    if Humanoid then
+        pcall(function() Humanoid.PlatformStand = true end)
     end
 end
 
@@ -379,46 +608,68 @@ local function StopHover()
         pcall(function() hoverVel:Destroy() end)
         hoverVel = nil
     end
+    if hoverGyro then
+        pcall(function() hoverGyro:Destroy() end)
+        hoverGyro = nil
+    end
+    if Humanoid then
+        pcall(function() Humanoid.PlatformStand = false end)
+    end
 end
 
--- Gerakan mulus tiap frame (mode melayang & jarak).
--- Nggak patah-patah lagi karena posisi dihitung tiap frame,
--- bukan loncat-loncat tiap 0.5 detik kayak versi lama.
+-- Gerakan terbang tiap frame (mode melayang & jarak):
+-- titik tumpu dihitung di dekat musuh, BodyVelocity mendorong
+-- badan ke situ (makin jauh makin cepat, dibatasi FarmSpeed),
+-- BodyGyro hadapin musuh biar kunai/skill kena.
 RunService.Heartbeat:Connect(function()
-    if not Flags.AutoFarm then return end
+    if not (Flags.AutoFarm or Flags.AutoBoss) then return end
     if Flags.FarmMode == "teleport" or Flags.Fly then return end
-    if not TargetAlive() then return end
     pcall(function()
         RefreshChar()
         if not Root then return end
+        if not TargetAlive() then
+            -- Musuh mati / belum ada: diam ngambang dulu
+            if hoverVel and hoverVel.Parent == Root then
+                hoverVel.Velocity = Vector3.new(0, 0, 0)
+            end
+            return
+        end
+        if not hoverVel or not hoverGyro then return end
         local hrp = GetRootOf(FarmTarget)
         if not hrp then return end
-        StartHover()
         local tPos = hrp.Position
         local dir = Vector3.new(Root.Position.X - tPos.X, 0,
             Root.Position.Z - tPos.Z)
         if dir.Magnitude < 0.5 then
             dir = Vector3.new(0, 0, 1)
         end
+        local stand
         if Flags.FarmMode == "melayang" then
             -- Ngambang di atas musuh, agak menjauh dikit
             local off = dir.Unit * (Flags.HoverHeight * 0.7)
-            local stand = Vector3.new(tPos.X + off.X,
+            stand = Vector3.new(tPos.X + off.X,
                 tPos.Y + Flags.HoverHeight, tPos.Z + off.Z)
-            Root.CFrame = Root.CFrame:Lerp(
-                CFrame.lookAt(stand, tPos), 0.5)
         else
             -- Melayang menghadap musuh pada jarak tertentu (enak buat kunai)
             local off = dir.Unit * Flags.HoverDist
-            local stand = Vector3.new(tPos.X + off.X, tPos.Y + 4,
+            stand = Vector3.new(tPos.X + off.X, tPos.Y + 4,
                 tPos.Z + off.Z)
-            Root.CFrame = Root.CFrame:Lerp(
-                CFrame.lookAt(stand, tPos), 0.5)
+        end
+        local move = stand - Root.Position
+        if move.Magnitude > 0.75 then
+            local speed = math.min(move.Magnitude * 3, Flags.FarmSpeed)
+            hoverVel.Velocity = move.Unit * speed
+        else
+            hoverVel.Velocity = Vector3.new(0, 0, 0)
+        end
+        if (tPos - Root.Position).Magnitude > 1 then
+            hoverGyro.CFrame = CFrame.lookAt(Root.Position, tPos)
         end
     end)
 end)
 
--- Otak farm: kunci target, serang sampai mati, ambil misi kalau sepi
+-- Otak farm: kunci target, serang sampai mati; kalau sepi dan
+-- Auto Quest nyala, misi desa otomatis diterima (CLIENTTALK).
 task.spawn(function()
     while true do
         task.wait(0.35)
@@ -426,10 +677,30 @@ task.spawn(function()
             pcall(function()
                 RefreshChar()
                 if not Root then return end
+                -- Manual Fly / mode teleport: fisika hover dimatikan
+                if Flags.Fly or Flags.FarmMode == "teleport" then
+                    StopHover()
+                end
                 if not TargetAlive() then
-                    FarmTarget = FindNearestEnemy(Flags.FarmRange)
+                    if Flags.AutoBoss and BossTarget
+                        and BossTarget.Parent and IsBoss(BossTarget) then
+                        -- Boss prioritas lebih tinggi dari musuh biasa
+                        FarmTarget = BossTarget
+                    else
+                        FarmTarget = FindNearestEnemy(Flags.FarmRange)
+                    end
                 end
                 if FarmTarget then
+                    if Flags.FarmMode ~= "teleport" and not Flags.Fly then
+                        StartHover()
+                        -- Kalau musuhnya jauh banget, hop mendekat dulu
+                        local hrp = GetRootOf(FarmTarget)
+                        if hrp and (Root.Position - hrp.Position).Magnitude > 250 then
+                            HopTeleport(CFrame.lookAt(
+                                hrp.Position + Vector3.new(0, Flags.HoverHeight + 4, 0),
+                                hrp.Position), 150)
+                        end
+                    end
                     if Flags.FarmMode == "teleport" then
                         local hrp = GetRootOf(FarmTarget)
                         if hrp then
@@ -442,57 +713,50 @@ task.spawn(function()
                         DoSkillSpam()
                     end
                 else
-                    -- Nggak ada musuh: cari NPC misi & terima misinya
-                    local npc, npcRoot = FindMissionNPC()
-                    if npc and npcRoot then
-                        if (Root.Position - npcRoot.Position).Magnitude > 12 then
-                            Root.CFrame = CFrame.lookAt(
-                                npcRoot.Position + Vector3.new(0, 3, 6),
-                                npcRoot.Position)
-                        end
-                        if tick() - lastMissionFire > 1.5 then
-                            lastMissionFire = tick()
-                            for _, pp in ipairs(npc:GetDescendants()) do
-                                if pp:IsA("ProximityPrompt") then
-                                    pcall(function()
-                                        fireproximityprompt(pp)
-                                    end)
-                                end
+                    -- Nggak ada musuh: terima misi supaya musuh misi spawn
+                    if Flags.AutoQuest and not QuestActive() then
+                        local npc, npcRoot = FindMissionNPC()
+                        if npc and npcRoot then
+                            if (Root.Position - npcRoot.Position).Magnitude > 12 then
+                                HopTeleport(CFrame.lookAt(
+                                    npcRoot.Position + Vector3.new(0, 3, 6),
+                                    npcRoot.Position), 100)
                             end
+                            AcceptQuestFrom(npc)
                         end
                     end
                 end
             end)
         else
-            if FarmTarget then
-                FarmTarget = nil
-            end
+            FarmTarget = nil
             StopHover()
         end
     end
 end)
 
--- Lemparan cepat terus-menerus (kunai/pukulan) selagi farm nyala
+-- Lemparan cepat terus-menerus (kunai/pukulan) selagi farm/boss nyala
 task.spawn(function()
     while true do
         task.wait(0.15)
-        if Flags.AutoFarm and Flags.FarmAttack and Flags.ToolSpam
-            and TargetAlive() then
+        if (Flags.AutoFarm or Flags.AutoBoss) and Flags.FarmAttack
+            and Flags.ToolSpam and TargetAlive() then
             SpamThrowTool()
         end
     end
 end)
 
 -- ================= AUTO SCROLL =================
--- Cari objek bernama *scroll* di map, terbang ke situ lalu ambil
--- otomatis (sentuh / fire prompt). Setelah itu farm lanjut sendiri.
+-- Scroll Shindo Life: objek bernama *scroll*/*paper*. Cara ambil
+-- (riset script Shindo Life): mendekat lalu ClickDetector atau
+-- RemoteEvent "invoke"; cadangan ProximityPrompt / sentuh langsung.
 local function FindScrolls()
     local found = {}
     local function scan(container, depth)
         if depth > 4 then return end
         for _, obj in ipairs(container:GetChildren()) do
             local lname = string.lower(obj.Name)
-            if string.find(lname, "scroll", 1, true) then
+            if string.find(lname, "scroll", 1, true)
+                or string.find(lname, "paper", 1, true) then
                 if obj:IsA("BasePart") then
                     table.insert(found, obj)
                 elseif obj:IsA("Model") or obj:IsA("Folder") then
@@ -511,9 +775,39 @@ local function FindScrolls()
     return found
 end
 
+-- Coba semua cara ambil scroll sekaligus
+local function GrabScroll(obj)
+    pcall(function()
+        if fireclickdetector == nil then return end
+        for _, cd in ipairs(obj:GetDescendants()) do
+            if cd:IsA("ClickDetector") then
+                fireclickdetector(cd)
+            end
+        end
+    end)
+    pcall(function()
+        local inv = obj:FindFirstChild("invoke", true)
+        if inv then
+            if inv:IsA("RemoteEvent") then
+                inv:FireServer(LocalPlayer)
+            elseif inv:IsA("ClickDetector") and fireclickdetector then
+                fireclickdetector(inv)
+            end
+        end
+    end)
+    pcall(function()
+        if fireproximityprompt == nil then return end
+        for _, pp in ipairs(obj:GetDescendants()) do
+            if pp:IsA("ProximityPrompt") then
+                fireproximityprompt(pp)
+            end
+        end
+    end)
+end
+
 task.spawn(function()
     while true do
-        task.wait(2)
+        task.wait(1.5)
         if Flags.AutoScroll then
             pcall(function()
                 RefreshChar()
@@ -525,16 +819,100 @@ task.spawn(function()
                     if obj:IsA("BasePart") then
                         part = obj
                     else
-                        part = GetRootOf(obj) or obj
+                        part = GetRootOf(obj)
+                            or obj:FindFirstChildWhichIsA("BasePart", true)
                     end
-                    -- Terbang ke scroll & sentuh biar keambil
-                    Root.CFrame = part.CFrame + Vector3.new(0, 3, 0)
-                    task.wait(0.2)
-                    for _, pp in ipairs(obj:GetDescendants()) do
-                        if pp:IsA("ProximityPrompt") then
-                            pcall(function()
-                                fireproximityprompt(pp)
-                            end)
+                    if part then
+                        -- Pindah bertahap ke scroll lalu ambil berkali-kali
+                        HopTeleport(part.CFrame + Vector3.new(0, 4, 0), 150)
+                        for _ = 1, 4 do
+                            RefreshChar()
+                            if not Root then break end
+                            Root.CFrame = part.CFrame
+                            GrabScroll(obj)
+                            task.wait(0.15)
+                        end
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+-- ================= AUTO BOSS =================
+-- Boss jadi prioritas: dicari terus, dikunci sampai mati.
+-- Kalau jaraknya jauh banget, pindah bertahap (hop) mendekat dulu.
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if Flags.AutoBoss then
+            pcall(function()
+                RefreshChar()
+                if not Root then return end
+                if not (BossTarget and BossTarget.Parent
+                    and IsBoss(BossTarget)) then
+                    BossTarget = FindNearestBoss(5000)
+                end
+                if BossTarget then
+                    FarmTarget = BossTarget
+                    if not Flags.Fly and Flags.FarmMode ~= "teleport" then
+                        StartHover()
+                        local hrp = GetRootOf(BossTarget)
+                        if hrp then
+                            local tPos = hrp.Position
+                            local dir = Vector3.new(
+                                Root.Position.X - tPos.X, 0,
+                                Root.Position.Z - tPos.Z)
+                            if dir.Magnitude < 0.5 then
+                                dir = Vector3.new(0, 0, 1)
+                            end
+                            local off = dir.Unit * Flags.HoverDist
+                            local stand = Vector3.new(tPos.X + off.X,
+                                tPos.Y + 4, tPos.Z + off.Z)
+                            if (Root.Position - stand).Magnitude > 80 then
+                                HopTeleport(CFrame.lookAt(stand, tPos), 150)
+                            end
+                        end
+                    end
+                    if Flags.FarmAttack then
+                        DoSkillSpam()
+                    end
+                    if Flags.ToolSpam then
+                        SpamThrowTool()
+                    end
+                else
+                    if not Flags.AutoFarm then
+                        FarmTarget = nil
+                    end
+                end
+            end)
+        else
+            BossTarget = nil
+            if not Flags.AutoFarm then
+                if FarmTarget and IsBoss(FarmTarget) then
+                    FarmTarget = nil
+                end
+                StopHover()
+            end
+        end
+    end
+end)
+
+-- Auto misi boss: coba terima misi dari bossdropmission /
+-- sengokubossfight (RemoteEvent CLIENTTALK) secara berkala.
+task.spawn(function()
+    while true do
+        task.wait(8)
+        if Flags.AutoBoss and Flags.BossMission then
+            pcall(function()
+                for _, folderName in ipairs({ "bossdropmission",
+                    "sengokubossfight" }) do
+                    local f = Workspace:FindFirstChild(folderName)
+                    if f then
+                        local missions = f:FindFirstChild("missions") or f
+                        for _, m in ipairs(missions:GetChildren()) do
+                            AcceptQuestFrom(m)
+                            task.wait(0.3)
                         end
                     end
                 end
@@ -1049,10 +1427,12 @@ end
 local TabMain = Window:MakeTab({ Name = "Utama", PremiumOnly = false })
 
 AddInfo(TabMain, "Cara Pakai",
-    "Auto Farm v2: melayang mulus di dekat musuh, KUNCI target, spam skill + "
-    .. "kunai/pukulan terus-menerus sampai mati, lalu otomatis pindah ke musuh "
-    .. "berikutnya. Kalau musuh habis, otomatis ambil misi dari NPC. "
-    .. "Auto Scroll: terbang ke scroll terdekat lalu ambil otomatis.")
+    "Auto Farm v2: terbang fisik (BodyVelocity) mulus ke dekat musuh, KUNCI "
+    .. "target, spam skill + kunai/pukulan terus-menerus sampai mati, lalu "
+    .. "pindah musuh berikutnya. Kalau musuh sepi + Auto Quest nyala, misi desa "
+    .. "otomatis diterima (metode CLIENTTALK missiongivers Shindo Life). "
+    .. "Auto Scroll: terbang ke scroll lalu ambil (ClickDetector/invoke). "
+    .. "Kalau badan nyangkut tembok/pohon, nyalakan Noclip di tab Gerak.")
 
 TabMain:AddSection({ Name = "Tempur" })
 
@@ -1139,6 +1519,18 @@ TabMain:AddSlider({
     Callback = function(v) Flags.FarmRange = v end,
 })
 
+TabMain:AddSlider({
+    Name = "Kecepatan Terbang Farm (studs/detik)",
+    Min = 10, Max = 300, Default = 80,
+    Callback = function(v) Flags.FarmSpeed = v end,
+})
+
+TabMain:AddToggle({
+    Name = "Auto Quest (terima misi desa otomatis kalau sepi)",
+    Default = false,
+    Callback = function(v) Flags.AutoQuest = v end,
+})
+
 TabMain:AddSection({ Name = "Scroll" })
 
 TabMain:AddToggle({
@@ -1153,6 +1545,57 @@ TabMain:AddToggle({
     Name = "Unlimited Stamina/Chakra (client)",
     Default = false,
     Callback = function(v) Flags.InfStats = v end,
+})
+
+-- ---------- TAB: BOSS ----------
+local TabBoss = Window:MakeTab({ Name = "Boss", PremiumOnly = false })
+
+AddInfo(TabBoss, "Boss per Desa (riset wiki)",
+    "Ember: Kor Gen2, Ember Fate - Obelisk: Sun Gen2, Ku Gen2, Obelisk Fate "
+    .. "- Nimbus: Mao Gen2, Gai Gen2, Eagle Companion, Santa Platinum Winter, "
+    .. "Nimbus Fate - Haze: Isu Gen2, Sei Gen2, Haze Fate - Jejunes: Sand "
+    .. "Crawler, Chu Gen1, Apol Spirit, Jayramaki, Headless Korashi. "
+    .. "Sub-map: Tempest (Lv300), Shindai Valley (Lv800), Ryuji Cave, "
+    .. "Mount Maki, Vinland, Espada, Forest of Embers (Lv300).")
+
+TabBoss:AddToggle({
+    Name = "Auto Boss (cari & serang boss sampai mati)",
+    Default = false,
+    Callback = function(v) Flags.AutoBoss = v end,
+})
+
+TabBoss:AddSlider({
+    Name = "Min HP Boss (x1000)",
+    Min = 1, Max = 100, Default = 5,
+    Callback = function(v) Flags.BossMinHP = v * 1000 end,
+})
+
+TabBoss:AddToggle({
+    Name = "Auto Misi Boss (bossdropmission/sengoku)",
+    Default = false,
+    Callback = function(v) Flags.BossMission = v end,
+})
+
+TabBoss:AddButton({
+    Name = "Teleport ke Boss Terdekat",
+    Callback = function()
+        RefreshChar()
+        if not Root then return end
+        local boss = FindNearestBoss(5000)
+        local r = boss and GetRootOf(boss) or nil
+        if r then
+            HopTeleport(CFrame.lookAt(
+                r.Position + Vector3.new(0, 20, 25), r.Position), 150)
+        else
+            pcall(function()
+                game:GetService("StarterGui"):SetCore("SendNotification", {
+                    Title = "Shindo Hub",
+                    Text = "Boss nggak ketemu di map ini",
+                    Duration = 4,
+                })
+            end)
+        end
+    end,
 })
 
 -- ---------- TAB: GERAK ----------
@@ -1476,6 +1919,9 @@ TabMisc:AddButton({
         Flags.AutoAttack = false
         Flags.AutoFarm = false
         Flags.AutoScroll = false
+        Flags.AutoQuest = false
+        Flags.AutoBoss = false
+        Flags.BossMission = false
         Flags.AutoTarget = false
         Flags.InfStats = false
         Flags.InfJump = false
@@ -1487,6 +1933,7 @@ TabMisc:AddButton({
         Flags.AutoConfirm = false
         Flags.LockMove = false
         FarmTarget = nil
+        BossTarget = nil
         StopHover()
         StopFly()
         RemovePlayerESP()
@@ -1501,8 +1948,10 @@ TabMisc:AddButton({
 })
 
 AddInfo(TabMisc, "Info",
-    "Shindo Life Hub v1.1 - DELTA Edition. Fitur farm/spin memakai metode generic "
-    .. "(scan otomatis) supaya lebih tahan update game. Gunakan dengan bijak, risiko ban ditanggung sendiri.")
+    "Shindo Life Hub v1.2 - DELTA Edition. Fitur farm/misi/boss dibuat dari "
+    .. "riset struktur game (missiongivers, CLIENTTALK, scroll ClickDetector, "
+    .. "boss wiki per desa) + fallback generic supaya tahan update game. "
+    .. "Gunakan dengan bijak, risiko ban ditanggung sendiri.")
 
 -- ================= INIT =================
 OrionLib:Init()
